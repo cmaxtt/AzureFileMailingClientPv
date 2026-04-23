@@ -1,0 +1,22 @@
+# Build results
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+bin/
+obj/
+
+# Visual Studio files
+.vs/
+*.suo
+*.user
+*.sln.docstates
+
+# NuGet
+packages/
+!packages/repositories.config
+
+# App specific
+Settings.cfg
+TMP/
+ARCBAK/
