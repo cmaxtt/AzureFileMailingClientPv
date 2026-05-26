@@ -10,9 +10,8 @@ Public Class Downloader
 
     Private _containerETAG As String
 
-    Private _engineThread As Thread
-
-    Private _stop As Boolean
+    Private _cancellationTokenSource As CancellationTokenSource
+    Private _runningTask As Task
 
     Private _currentProgress As DownloadProgessInfo
 
@@ -56,7 +55,7 @@ Public Class Downloader
     End Property
     Public ReadOnly Property IsRunning As Boolean
         Get
-            Return _engineThread IsNot Nothing AndAlso _engineThread.IsAlive = True
+            Return _runningTask IsNot Nothing AndAlso Not _runningTask.IsCompleted
         End Get
     End Property
 
@@ -64,28 +63,41 @@ Public Class Downloader
     Public Sub Start()
         StopEverything()
 
-        _stop = False
+        _cancellationTokenSource = New CancellationTokenSource()
 
-        _engineThread = ThreadHelper.RunOnBackgroundThread(AddressOf CheckLoop)
+        Dim token As CancellationToken = _cancellationTokenSource.Token
+        _runningTask = Task.Run(Function() CheckLoop(token), token)
     End Sub
 
     Public Async Function StopEverythingAsync() As Task
-        Await Task.Run(Sub()
-                           StopEverything()
-                       End Sub)
+        If _cancellationTokenSource IsNot Nothing Then
+            _cancellationTokenSource.Cancel()
+        End If
+
+        If _runningTask IsNot Nothing Then
+            Try
+                Await _runningTask
+            Catch ex As Exception
+                ' Ignore task cancellation/exceptions during stop
+            End Try
+        End If
     End Function
 
     Public Sub StopEverything()
-
-        _stop = True
-
-        If _engineThread IsNot Nothing AndAlso _engineThread.IsAlive Then
-            _engineThread.Join()
+        If _cancellationTokenSource IsNot Nothing Then
+            _cancellationTokenSource.Cancel()
         End If
 
+        If _runningTask IsNot Nothing Then
+            Try
+                _runningTask.Wait()
+            Catch ex As Exception
+                ' Ignore task cancellation/exceptions during stop
+            End Try
+        End If
     End Sub
 
-    Private Sub CheckLoop()
+    Private Async Function CheckLoop(ByVal token As CancellationToken) As Task
 
         OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn))
 
@@ -93,23 +105,20 @@ Public Class Downloader
         'perform the check
         Dim t As Date = Date.Now.AddSeconds(-(Me.CheckIntervalSeconds + 1))
 
-        Do Until _stop
+        Do Until token.IsCancellationRequested
             If (Date.Now - t).TotalSeconds >= Me.CheckIntervalSeconds Then
 
                 Try
-                    If ContainerModified() Then
+                    OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.Scanning))
 
-                        OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.Scanning))
+                    Dim files As FileDownloadInfo() = ResolveRelevantFiles(token)
 
-                        Dim files As FileDownloadInfo() = ResolveRelevantFiles()
+                    If files.Length > 0 AndAlso Not token.IsCancellationRequested Then
+                        OnFilesFound(New FilesFoundEventArgs(files.Length))
 
-                        If files.Length > 0 Then
-                            OnFilesFound(New FilesFoundEventArgs(files.Length))
+                        OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.TransferringFiles))
+                        Await DownloadFilesAsync(files, token)
 
-                            OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.TransferringFiles))
-                            DownloadFiles(files)
-
-                        End If
                     End If
 
                     t = Date.Now
@@ -121,13 +130,17 @@ Public Class Downloader
             End If
 
             OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.Idle))
-            Thread.Sleep(50)
+            Try
+                Await Task.Delay(50, token)
+            Catch ex As TaskCanceledException
+                Exit Do
+            End Try
         Loop
 
         OnDownloaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOff))
-    End Sub
+    End Function
 
-    Private Sub DownloadFiles(ByVal files As IList(Of FileDownloadInfo))
+    Private Async Function DownloadFilesAsync(ByVal files As IList(Of FileDownloadInfo), ByVal token As CancellationToken) As Task
 
         _currentProgress = New DownloadProgessInfo
 
@@ -144,7 +157,7 @@ Public Class Downloader
             _currentProgress.FileProgress.FileSize = f.FileSize
             _currentProgress.FileProgress.BytesTrans = 0
 
-            Dim downloadedFile As String = DownloadBlobToTempFolder(f.BlobReference)
+            Dim downloadedFile As String = Await DownloadBlobToTempFolderAsync(f.BlobReference, token)
 
             If downloadedFile = "<stopped>" Then
                 Exit For
@@ -164,22 +177,22 @@ Public Class Downloader
 
             _currentProgress.TotalProgess.FilesTransferred += 1
 
-            If _stop Then Exit For
+            If token.IsCancellationRequested Then Exit For
         Next
 
-        If Not _stop Then
+        If Not token.IsCancellationRequested Then
             RaiseProgressChanged()
 
             'It is not necessary to wait for this
             'to complete so we execute it on another thread.
-            ThreadHelper.RunOnBackgroundThread(Sub()
-                                                   CleanUpDeliveredBlobs(files.Select(Function(ff) ff.BlobReference))
-                                               End Sub)
+            Dim blobRefs As List(Of CloudBlockBlob) = files.Select(Function(ff) ff.BlobReference).ToList()
+            Dim cleanTask = Task.Run(Sub() CleanUpDeliveredBlobs(blobRefs))
 
             OnTransferComplete(New TransferCompleteEventArgs(files.Count, files.Count))
         End If
-    End Sub
-    Private Function DownloadBlobToTempFolder(ByVal blob As CloudBlockBlob) As String
+    End Function
+
+    Private Async Function DownloadBlobToTempFolderAsync(ByVal blob As CloudBlockBlob, ByVal token As CancellationToken) As Task(Of String)
 
         Dim tempFolder As String = GetAndCreateTempFolder()
         Dim tmpFile As String
@@ -188,11 +201,11 @@ Public Class Downloader
         tmpFile = tempFolder + "\" + GenerateRandomFileName()
 
         Using fs As New FileStream(tmpFile, FileMode.Create, FileAccess.Write, FileShare.None)
-            Using blobStream As Stream = blob.OpenRead
+            Using blobStream As Stream = Await blob.OpenReadAsync(token)
                 Using br As BinaryReader = New BinaryReader(blobStream)
                     Using bw As New BinaryWriter(fs)
                         Do
-                            If _stop Then
+                            If token.IsCancellationRequested Then
                                 Return "<stopped>"
                             End If
 
@@ -217,7 +230,7 @@ Public Class Downloader
         Return tmpFile
     End Function
 
-    Private Function ResolveRelevantFiles() As FileDownloadInfo()
+    Private Function ResolveRelevantFiles(ByVal token As CancellationToken) As FileDownloadInfo()
 
         Dim ret As New List(Of FileDownloadInfo)
         Dim container As CloudBlobContainer = AzureSimple.GetContainer(Me.ConnectionString, Me.ContainerName)
@@ -226,6 +239,7 @@ Public Class Downloader
         Dim cnt As Integer = 0
 
         For Each b In blobs
+            If token.IsCancellationRequested Then Exit For
             cnt += 1
 
             OnScanningBlobs(New ScanningBlobsEventArgs(cnt, blobs.Length))
@@ -255,13 +269,11 @@ Public Class Downloader
                 End If
 
             End Using
-
-
-
         Next
 
         Return ret.ToArray
     End Function
+
     Private Sub CleanUpDeliveredBlobs(ByVal blobs As IEnumerable(Of CloudBlockBlob))
 
         For Each b As CloudBlockBlob In blobs
@@ -285,7 +297,7 @@ Public Class Downloader
 
         OnTransferProgress(e)
     End Sub
-    
+
 
     Private Function ResolveDownloadDestinations(ByVal mailInfo As MailInfoMetadata) As String()
         Dim destFolders As New List(Of String)
@@ -301,6 +313,7 @@ Public Class Downloader
 
         Return destFolders.ToArray
     End Function
+
     Private Sub RemoveLocalMailboxesFromBlob(ByVal blob As CloudBlockBlob) ', ByVal mailboxes As IEnumerable(Of String))
         Using lock As IBlobLock = AzureSimple.SyncLockBlob(blob)
             Dim localMailboxes As String() = Me.Mailboxes.Select(Function(mb) mb.MailBoxName).ToArray

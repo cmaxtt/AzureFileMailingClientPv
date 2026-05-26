@@ -7,9 +7,8 @@ Public Class Uploader
 
     Private _uploadTasks As New UploadTaskCollection
 
-    Private _stop As Boolean
-
-    Private _engineThread As Thread
+    Private _cancellationTokenSource As CancellationTokenSource
+    Private _runningTask As Task
 
     Private _curProgress As New UploadProgressInfo
 
@@ -50,23 +49,37 @@ Public Class Uploader
 
     Public ReadOnly Property IsRunning As Boolean
         Get
-            Return _engineThread IsNot Nothing AndAlso _engineThread.IsAlive
+            Return _runningTask IsNot Nothing AndAlso Not _runningTask.IsCompleted
         End Get
     End Property
 
     Public Async Function StopEverythingAsync() As Task
 
-        Await Task.Run(Sub()
-                           Me.StopEverything()
-                       End Sub)
+        If _cancellationTokenSource IsNot Nothing Then
+            _cancellationTokenSource.Cancel()
+        End If
+
+        If _runningTask IsNot Nothing Then
+            Try
+                Await _runningTask
+            Catch ex As Exception
+                ' Ignore task cancellation/exceptions during stop
+            End Try
+        End If
 
     End Function
     Public Sub StopEverything()
 
-        _stop = True
+        If _cancellationTokenSource IsNot Nothing Then
+            _cancellationTokenSource.Cancel()
+        End If
 
-        If _engineThread IsNot Nothing AndAlso _engineThread.IsAlive Then
-            _engineThread.Join()
+        If _runningTask IsNot Nothing Then
+            Try
+                _runningTask.Wait()
+            Catch ex As Exception
+                ' Ignore task cancellation/exceptions during stop
+            End Try
         End If
 
     End Sub
@@ -74,30 +87,36 @@ Public Class Uploader
     Public Sub StartChecking()
         StopEverything()
 
-        _stop = False
+        _cancellationTokenSource = New CancellationTokenSource()
 
-        _engineThread = ThreadHelper.RunOnBackgroundThread(AddressOf CheckLoop)
+        Dim token As CancellationToken = _cancellationTokenSource.Token
+        _runningTask = Task.Run(Function() CheckLoop(token), token)
     End Sub
 
-    Private Sub CheckLoop()
+    Private Async Function CheckLoop(ByVal token As CancellationToken) As Task
         OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn))
 
         'We subtract from the present time so the first iteration of the loop will
         'perform the check
         Dim t As Date = Date.Now.AddSeconds(-(Me.CheckIntervalSeconds + 1))
 
-        Do Until _stop
+        Do Until token.IsCancellationRequested
             If (Date.Now - t).TotalSeconds >= Me.CheckIntervalSeconds Then
 
                 Try
                     OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.Scanning))
                     Dim changedFiles As FileUploadInfo() = InitFilesForUpload()
 
-                    If changedFiles.Length > 0 Then
-                        OnFilesFound(New FilesFoundEventArgs(changedFiles.Length))
+                    If changedFiles.Length > 0 AndAlso Not token.IsCancellationRequested Then
+                        ' Wait 10 seconds before starting the upload to ensure the files have finished saving completely
+                        Await Task.Delay(10000, token)
 
-                        OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.TransferringFiles))
-                        UploadFiles(changedFiles)
+                        If Not token.IsCancellationRequested Then
+                            OnFilesFound(New FilesFoundEventArgs(changedFiles.Length))
+
+                            OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.TransferringFiles))
+                            Await UploadFilesAsync(changedFiles, token)
+                        End If
                     End If
 
                     t = Date.Now
@@ -109,20 +128,23 @@ Public Class Uploader
             End If
 
             OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOn, EngineSecondaryState.Idle))
-            Thread.Sleep(50)
+            Try
+                Await Task.Delay(50, token)
+            Catch ex As TaskCanceledException
+                Exit Do
+            End Try
         Loop
 
         OnUploaderStateChanged(New EngineStateChangedEventArgs(EngineState.EngineOff))
-    End Sub
-    Private Sub UploadFiles(ByVal files As IList(Of FileUploadInfo))
+    End Function
+
+    Private Async Function UploadFilesAsync(ByVal files As IList(Of FileUploadInfo), ByVal token As CancellationToken) As Task
 
         Dim container As CloudBlobContainer = AzureSimple.GetContainer(Me.ConnectionString, Me.ContainerName)
 
-        Dim buffer As Byte() ' = New Byte(BUFFERSIZE - 1) {}
-        'Dim fileBytesTransferred As Long
+        Dim buffer As Byte()
 
         Dim uploadSize As Long = files.Sum(Function(f) f.Info.Length)
-        Dim totalBytesTrans As Long = 0
 
         _curProgress = New UploadProgressInfo
 
@@ -131,7 +153,7 @@ Public Class Uploader
         _curProgress.TotalBytesTransferred = 0
         _curProgress.FilesTransferred = 0
 
-        container.CreateIfNotExists()
+        Await container.CreateIfNotExistsAsync(token)
 
         For Each file As FileUploadInfo In files
 
@@ -147,12 +169,12 @@ Public Class Uploader
             blob.Metadata.Add("MAILINFO", file.Metadata.ToBase64)
 
             Using fs As New FileStream(file.Info.FullName, FileMode.Open, FileAccess.Read, FileShare.Read)
-                Using br As New BinaryReader(fs)
+                Using br As BinaryReader = New BinaryReader(fs)
                     blobWriter = New AzureBlockBlobWriter(blob)
 
                     blobWriter.BlockSize = AppConstants.UPLOAD_BUFFER_SIZE
 
-                    Do Until fs.Position = fs.Length OrElse _stop
+                    Do Until fs.Position = fs.Length OrElse token.IsCancellationRequested
                         buffer = br.ReadBytes(AppConstants.UPLOAD_BUFFER_SIZE)
 
                         blobWriter.WriteBytes(buffer)
@@ -165,8 +187,6 @@ Public Class Uploader
 
                     completed = fs.Position = fs.Length
                 End Using
-
-
             End Using
 
             If completed Then
@@ -181,9 +201,6 @@ Public Class Uploader
                 'has changed. It changes every time an update is made to the resource.
                 ContainerUpdated(container)
 
-                'UpdateContainerVersionKey(container)
-
-
                 file.Info.Attributes = file.Info.Attributes Xor FileAttributes.Archive
 
                 Try
@@ -196,15 +213,15 @@ Public Class Uploader
 
             End If
 
-            If _stop Then Exit For
+            If token.IsCancellationRequested Then Exit For
         Next
 
 
-        If Not _stop Then
+        If Not token.IsCancellationRequested Then
             RaiseProgress()
             OnTransferComplete(New TransferCompleteEventArgs(_curProgress.TotalFiles, _curProgress.FilesTransferred))
         End If
-    End Sub
+    End Function
 
     Private Sub ArchiveFile(ByVal fileInfo As FileInfo)
         Dim arcbakDir As String = Path.Combine(Application.StartupPath, "ARCBAK")
@@ -214,7 +231,7 @@ Public Class Uploader
 
         Dim timestamp As String = Date.Now.ToString("yyyyMMdd_HHmmss")
         Dim baseName As String = Path.GetFileNameWithoutExtension(fileInfo.Name)
-        
+
         Dim newFileName As String = String.Format("{0}_{1}.txt", baseName, timestamp)
         Dim newFilePath As String = Path.Combine(arcbakDir, newFileName)
 
@@ -372,4 +389,3 @@ Public Class Uploader
 
     End Class
 End Class
-
